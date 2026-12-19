@@ -1,0 +1,17 @@
+quality_check,value
+study_rows_after_exact_deduplication,450
+unique_study_ids,450
+biometry_rows_after_exact_deduplication,438
+unique_biometry_study_ids,430
+studies_without_biometry,47
+biometry_ids_without_study,27
+studies_with_invalid_or_missing_gestational_age,23
+invalid_or_missing_scan_dates,0
+invalid_or_missing_maternal_age,6
+invalid_or_missing_birth_weight,115
+merged_rows,458
+merged_unique_studies,450
+missing_bpd_mm,47
+missing_hc_mm,47
+missing_ac_mm,47
+missing_fl_mm,47

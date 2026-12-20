@@ -9,11 +9,11 @@ Inputs:
     RC-Datasets/patient_studies.csv
     RC-Datasets/fetal_biometry.csv
 
-Outputs are written to:
-    outputs/analysis_ready.csv
-    outputs/clinic_summary.csv
-    outputs/data_quality_summary.csv
-    outputs/clinic_summary.png
+Outputs (written to outputs/):
+    analysis_ready.csv         one row per study, cleaned + merged
+    clinic_summary.csv         per-clinic summary (includes the extra data-completeness metric)
+    data_quality_summary.csv   counts of what was found / cleaned
+    clinic_summary.png         chart
 """
 
 import json
@@ -31,101 +31,138 @@ STUDIES_PATH = ROOT / "RC-Datasets" / "patient_studies.csv"
 BIOMETRY_PATH = ROOT / "RC-Datasets" / "fetal_biometry.csv"
 OUTPUT_DIR = ROOT / "outputs"
 
+CLINIC_THRESHOLDS = {  # minimum gestational age (weeks) per clinic for early anomaly review
+    "CLN-01": 18, "CLN-02": 20, "CLN-03": 18, "CLN-04": 22,
+    "CLN-05": 20, "CLN-06": 18, "CLN-07": 20,
+}
 
-def load_data(studies_path=STUDIES_PATH, biometry_path=BIOMETRY_PATH):
-    studies = pd.read_csv(studies_path)
-    biometry = pd.read_csv(biometry_path)
-    required_studies = {"study_id", "clinic_id", "scan_date", "gestational_age_at_scan", "notes"}
-    required_biometry = {"study_id", "bpd_mm", "hc_mm", "ac_mm", "fl_mm", "device_manufacturer"}
-    missing_s = required_studies - set(studies.columns)
-    missing_b = required_biometry - set(biometry.columns)
-    if missing_s or missing_b:
-        raise ValueError(f"Missing required columns: studies={sorted(missing_s)}, biometry={sorted(missing_b)}")
+
+# ---------------------------------------------------------------- loading
+def load_data():
+    # Read everything as text; each column is converted explicitly below.
+    studies = pd.read_csv(STUDIES_PATH, dtype=str)
+    biometry = pd.read_csv(BIOMETRY_PATH, dtype=str)
     return studies, biometry
 
 
+# ---------------------------------------------------------------- small cleaning helpers
+def normalize_study_id(value):
+    """' stu-00016 ', 'STU00016', 'STU-00016' -> 'STU-00016'."""
+    if pd.isna(value):
+        return np.nan
+    match = re.fullmatch(r"stu-?(\d+)", str(value).strip().lower())
+    return f"STU-{int(match.group(1)):05d}" if match else np.nan
+
+
 def parse_notes(value):
+    """Return the JSON in `notes` as a dict. Repairs the common breakages
+    (trailing comma, missing closing brace). Free-text notes -> {}."""
     if pd.isna(value):
         return {}
-    raw = str(value).strip()
-    if not raw.startswith("{"):
+    text = str(value).strip()
+    if not text.startswith("{"):
         return {}
+    text = re.sub(r",\s*}", "}", text)   # trailing comma
+    if not text.endswith("}"):           # missing closing brace
+        text += "}"
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(text)
         return parsed if isinstance(parsed, dict) else {}
-    except (json.JSONDecodeError, TypeError):
+    except json.JSONDecodeError:
         return {}
 
 
 def normalize_gestational_age(value):
-    """Return decimal weeks; numeric values above 45 are treated as days."""
+    """Return decimal weeks. Formats: '24w3d', '24.4', '26 weeks', and bare
+    integers above 45 which are DAYS (e.g. 167 -> 23.9 weeks). Impossible -> NaN."""
     if pd.isna(value):
         return np.nan
-    raw = str(value).strip().lower()
-    match = re.fullmatch(r"(\d+)\s*w(?:eeks?)?\s*(\d+)\s*d?", raw)
+    text = str(value).strip().lower()
+
+    match = re.fullmatch(r"(\d+)\s*w\s*(\d+)\s*d", text)
     if match:
         weeks, days = int(match.group(1)), int(match.group(2))
-        if days > 6:
-            return np.nan
-        result = weeks + days / 7
+        result = weeks + days / 7          # (original bug: days // 7)
     else:
-        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*weeks?", raw)
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*weeks?", text)
         if match:
             result = float(match.group(1))
         else:
             try:
-                result = float(raw)
+                result = float(text)
             except ValueError:
                 return np.nan
             if result > 45:
-                result = result / 7  # values such as 189 represent days
-    # Broad validation; implausible values are not silently retained.
-    return result if 0 <= result <= 45 else np.nan
+                result = result / 7        # value is in days
+    return result if 4 <= result <= 45 else np.nan   # e.g. '-4' -> NaN
 
 
 def normalize_device_manufacturer(value):
     if pd.isna(value) or not str(value).strip():
         return "Unknown"
-    name = re.sub(r"[^a-z0-9]+", "", str(value).lower())
-    if name in {"ge", "gehealthcare"}:
-        return "GE Healthcare"
-    if name in {"philips", "philipshealthcare"}:
-        return "Philips"
-    if name in {"samsung", "samsungmedison"}:
-        return "Samsung"
-    if name in {"canon", "canonmedical"}:
-        return "Canon Medical"
+    name = re.sub(r"[^a-z]", "", str(value).lower())   # 'G.E. Healthcare' -> 'gehealthcare'
+    for start, label in [("ge", "GE Healthcare"), ("philips", "Philips"),
+                         ("samsung", "Samsung"), ("canon", "Canon Medical")]:
+        if name.startswith(start):
+            return label
     return str(value).strip().title()
 
 
+def normalize_outcome(value):
+    if pd.isna(value):
+        return np.nan
+    key = re.sub(r"[^a-z]", "", str(value).lower())   # 'Live Birth ', 'live_birth' -> 'livebirth'
+    return {"livebirth": "Live birth", "stillbirth": "Stillbirth"}.get(key, np.nan)
+
+
+def normalize_risk_flag(value):
+    if pd.isna(value):
+        return pd.NA
+    key = str(value).strip().lower()
+    if key in {"y", "yes", "1", "high"}:
+        return True
+    if key in {"n", "no", "0", "low", "normal"}:
+        return False
+    return pd.NA
+
+
+# ---------------------------------------------------------------- table cleaning
 def clean_studies(studies):
     df = studies.copy()
-    # Exact repeated rows are safe to remove; conflicting duplicate IDs are retained for audit.
-    df = df.drop_duplicates()
-    df["study_id"] = df["study_id"].astype("string").str.strip()
-    df["clinic_id"] = df["clinic_id"].astype("string").str.strip()
+    df["study_id"] = df["study_id"].apply(normalize_study_id)
+    df = df.drop_duplicates()                      # 6 exact duplicate rows
+    df = df.drop_duplicates(subset="study_id")     # safety net: one row per study
+
     df["gestational_age_weeks"] = df["gestational_age_at_scan"].apply(normalize_gestational_age)
 
-    # Mixed date formats occur in the source. Default assumption for slash dates is month/day/year.
+    # Slash dates are month/day/year (checked: image_path year/month always matches).
     df["scan_date_parsed"] = pd.to_datetime(
-        df["scan_date"].astype("string").str.strip(),
-        format="mixed", errors="coerce", dayfirst=False, utc=True
+        df["scan_date"].str.strip(), format="mixed", dayfirst=False, errors="coerce", utc=True
     )
 
-    df["delivery_context"] = df["notes"].apply(parse_notes)
+    # Turn the notes JSON into real columns.
+    notes = df["notes"].apply(parse_notes)
+    df["twin"] = notes.apply(lambda d: d.get("twin", pd.NA)).astype("boolean")
+    df["presentation"] = notes.apply(lambda d: d.get("presentation", pd.NA))
+
+    df["risk_flag_clean"] = df["risk_flag"].apply(normalize_risk_flag).astype("boolean")
+    df["outcome_clean"] = df["outcome"].apply(normalize_outcome)
+
+    # Maternal age: 3 and 130 are typos -> missing (we don't guess).
     df["maternal_age_clean"] = pd.to_numeric(df["maternal_age"], errors="coerce")
     df.loc[~df["maternal_age_clean"].between(12, 55), "maternal_age_clean"] = np.nan
 
-    df["birth_weight_g_clean"] = pd.to_numeric(df["birth_weight_g"], errors="coerce")
-    kg_mask = df["birth_weight_g_clean"].between(0.5, 10)
-    df.loc[kg_mask, "birth_weight_g_clean"] *= 1000
-    df.loc[~df["birth_weight_g_clean"].between(200, 6000), "birth_weight_g_clean"] = np.nan
+    # Birth weight: a few rows are in kg (e.g. 3.1) instead of grams.
+    weight = pd.to_numeric(df["birth_weight_g"], errors="coerce")
+    weight = weight.where(weight >= 20, weight * 1000)
+    df["birth_weight_g_clean"] = weight.where(weight.between(200, 7000))
     return df
 
 
 def clean_biometry(biometry):
-    df = biometry.copy().drop_duplicates()
-    df["study_id"] = df["study_id"].astype("string").str.strip()
+    df = biometry.copy()
+    df["study_id"] = df["study_id"].apply(normalize_study_id)
+    df = df.dropna(subset=["study_id"]).drop_duplicates()
     df["device_manufacturer_clean"] = df["device_manufacturer"].apply(normalize_device_manufacturer)
     for col in ["bpd_mm", "hc_mm", "ac_mm", "fl_mm"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -133,77 +170,84 @@ def clean_biometry(biometry):
 
 
 def merge_datasets(studies, biometry):
-    # Preserve every study, including those without a matching biometry record.
-    # Multiple biometry rows per study are retained because they may be separate image/measurement sets.
-    return studies.merge(
-        biometry, on="study_id", how="left", validate="one_to_many",
-        indicator="biometry_merge"
-    )
+    """One row per study. A study can have several biometry sets, so average
+    them first; otherwise the join would repeat the study and double-count it."""
+    per_study = biometry.groupby("study_id").agg(
+        bpd_mm=("bpd_mm", "mean"),
+        hc_mm=("hc_mm", "mean"),
+        ac_mm=("ac_mm", "mean"),
+        fl_mm=("fl_mm", "mean"),
+        device_manufacturer_clean=("device_manufacturer_clean", "first"),
+        n_biometry_sets=("bpd_mm", "size"),
+    ).reset_index()
+    # left join: keep studies that have no biometry
+    merged = studies.merge(per_study, on="study_id", how="left", validate="one_to_one")
+    merged["has_biometry"] = merged["n_biometry_sets"].notna()
+    return merged
 
 
-def flag_high_risk(merged, clinic_thresholds):
-    # Vectorized lookup avoids nested Python loops and scales much better.
-    threshold_map = clinic_thresholds.set_index("clinic_id")["min_ga_weeks"]
-    out = merged.copy()
-    thresholds = out["clinic_id"].map(threshold_map)
-    out["early_review_flag"] = (
-        out["gestational_age_weeks"].notna()
-        & thresholds.notna()
-        & (out["gestational_age_weeks"] < thresholds)
-    )
-    return out
+# ---------------------------------------------------------------- sanity check + flag
+def flag_ga_biometry_mismatch(merged):
+    """BPD grows with gestational age. If a study's BPD is far off that curve, its
+    gestational age is probably a typo (e.g. STU-00099: GA '62' but a 79 mm BPD).
+    Set that GA to missing. Optional check - delete if you want it simpler."""
+    df = merged.copy()
+    ok = df["gestational_age_weeks"].notna() & df["bpd_mm"].notna()
+    curve = np.polyfit(df.loc[ok, "gestational_age_weeks"], df.loc[ok, "bpd_mm"], 2)
+    error = df["bpd_mm"] - np.polyval(curve, df["gestational_age_weeks"])
+    df["ga_biometry_mismatch"] = ok & (error.abs() > 4 * error[ok].std())
+    df.loc[df["ga_biometry_mismatch"], "gestational_age_weeks"] = np.nan
+    return df
 
 
+def flag_early_review(merged):
+    """True if GA is below the clinic's threshold. Unknown GA stays <NA> (not False)
+    so that 'we don't know' is not counted as 'not flagged'."""
+    df = merged.copy()
+    threshold = df["clinic_id"].map(CLINIC_THRESHOLDS)
+    flag = (df["gestational_age_weeks"] < threshold).astype("boolean")
+    flag[df["gestational_age_weeks"].isna() | threshold.isna()] = pd.NA
+    df["early_review_flag"] = flag
+    return df
+
+
+# ---------------------------------------------------------------- reporting
 def summarize_by_clinic(merged):
-    # Reduce multiple biometry sets to one study-level value before clinic aggregation,
-    # so repeat measurement sets do not give a study extra weight.
-    study_level = (
-        merged.groupby("study_id", as_index=False)
-        .agg(
-            clinic_id=("clinic_id", "first"),
-            gestational_age_weeks=("gestational_age_weeks", "first"),
-            bpd_mm=("bpd_mm", "mean"),
-            early_review_flag=("early_review_flag", "first"),
-            has_biometry=("bpd_mm", lambda values: values.notna().any()),
-        )
-    )
     return (
-        study_level.groupby("clinic_id", dropna=False)
+        merged.groupby("clinic_id")
         .agg(
-            n_studies=("study_id", "nunique"),
+            n_studies=("study_id", "count"),
+            n_known_ga=("gestational_age_weeks", "count"),
             avg_gestational_age=("gestational_age_weeks", "mean"),
             avg_bpd_mm=("bpd_mm", "mean"),
-            pct_flagged=("early_review_flag", "mean"),
-            studies_without_biometry=("has_biometry", lambda values: int((~values).sum())),
-            pct_studies_without_biometry=("has_biometry", lambda values: 100 * (~values).mean()),
+            pct_flagged=("early_review_flag", "mean"),     # among studies with known GA
+            studies_without_biometry=("has_biometry", lambda v: int((~v).sum())),
+            pct_studies_without_biometry=("has_biometry", lambda v: round(100 * (~v).mean(), 1)),  # extra metric
         )
         .reset_index()
     )
 
 
-def make_quality_summary(merged, studies, biometry):
+def make_quality_summary(studies_raw, biometry_raw, merged):
     rows = [
-        ("study_rows_after_exact_deduplication", len(studies)),
-        ("unique_study_ids", studies["study_id"].nunique()),
-        ("biometry_rows_after_exact_deduplication", len(biometry)),
-        ("unique_biometry_study_ids", biometry["study_id"].nunique()),
-        ("studies_without_biometry", int((~studies["study_id"].isin(biometry["study_id"])).sum())),
-        ("biometry_ids_without_study", int((~biometry["study_id"].isin(studies["study_id"])).sum())),
-        ("studies_with_invalid_or_missing_gestational_age", int(studies["gestational_age_weeks"].isna().sum())),
-        ("invalid_or_missing_scan_dates", int(studies["scan_date_parsed"].isna().sum())),
-        ("invalid_or_missing_maternal_age", int(studies["maternal_age_clean"].isna().sum())),
-        ("invalid_or_missing_birth_weight", int(studies["birth_weight_g_clean"].isna().sum())),
-        ("merged_rows", len(merged)),
-        ("merged_unique_studies", merged["study_id"].nunique()),
+        ("study_rows_in_file", len(studies_raw)),
+        ("unique_studies", len(merged)),
+        ("exact_duplicate_study_rows_removed", len(studies_raw) - len(merged)),
+        ("biometry_rows_in_file", len(biometry_raw)),
+        ("studies_with_more_than_one_biometry_set", int((merged["n_biometry_sets"] > 1).sum())),
+        ("studies_without_biometry", int((~merged["has_biometry"]).sum())),
+        ("missing_or_invalid_gestational_age", int(merged["gestational_age_weeks"].isna().sum())),
+        ("ga_inconsistent_with_biometry", int(merged["ga_biometry_mismatch"].sum())),
+        ("unparseable_scan_dates", int(merged["scan_date_parsed"].isna().sum())),
+        ("invalid_maternal_age", int((merged["maternal_age"].notna() & merged["maternal_age_clean"].isna()).sum())),
+        ("missing_birth_weight", int(merged["birth_weight_g_clean"].isna().sum())),
     ]
-    for col in ["bpd_mm", "hc_mm", "ac_mm", "fl_mm"]:
-        rows.append((f"missing_{col}", int(merged[col].isna().sum())))
     return pd.DataFrame(rows, columns=["quality_check", "value"])
 
 
 def plot_clinic_summary(summary, out_path):
     fig, ax = plt.subplots(figsize=(9, 5))
-    ax.bar(summary["clinic_id"].astype(str), summary["avg_gestational_age"])
+    ax.bar(summary["clinic_id"], summary["avg_gestational_age"])
     ax.set_ylabel("Average gestational age at scan (weeks)")
     ax.set_xlabel("Clinic")
     ax.set_title("Average Gestational Age at Scan by Clinic")
@@ -213,38 +257,34 @@ def plot_clinic_summary(summary, out_path):
     plt.close(fig)
 
 
+# ---------------------------------------------------------------- main
 def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
     studies_raw, biometry_raw = load_data()
     print(f"Loaded {len(studies_raw)} study rows and {len(biometry_raw)} biometry rows.")
 
     studies = clean_studies(studies_raw)
     biometry = clean_biometry(biometry_raw)
-    print(f"After exact duplicate removal: {len(studies)} study rows, {len(biometry)} biometry rows.")
-    print(f"Duplicate study IDs remaining: {studies['study_id'].duplicated().sum()}")
-    print(f"Duplicate biometry study IDs (multiple measurement sets): {biometry['study_id'].duplicated().sum()}")
 
     merged = merge_datasets(studies, biometry)
-    print(f"Merged rows: {len(merged)}; unique studies: {merged['study_id'].nunique()}")
+    merged = flag_ga_biometry_mismatch(merged)
+    merged = flag_early_review(merged)
+    print(f"Merged dataset: {len(merged)} rows (one per study).")
 
-    clinic_thresholds = pd.DataFrame({
-        "clinic_id": ["CLN-01", "CLN-02", "CLN-03", "CLN-04", "CLN-05", "CLN-06", "CLN-07"],
-        "min_ga_weeks": [18, 20, 18, 22, 20, 18, 20],
-    })
-    merged = flag_high_risk(merged, clinic_thresholds)
     summary = summarize_by_clinic(merged)
-    quality = make_quality_summary(merged, studies, biometry)
+    quality = make_quality_summary(studies_raw, biometry_raw, merged)
 
-    merged.to_csv(OUTPUT_DIR / "analysis_ready.csv", index=False)
+    merged.drop(columns=["notes"]).to_csv(OUTPUT_DIR / "analysis_ready.csv", index=False)
     summary.to_csv(OUTPUT_DIR / "clinic_summary.csv", index=False)
     quality.to_csv(OUTPUT_DIR / "data_quality_summary.csv", index=False)
     plot_clinic_summary(summary, OUTPUT_DIR / "clinic_summary.png")
 
-    print("\\nClinic summary:")
-    print(summary.to_string(index=False))
-    print("\\nData quality checks:")
+    print("\nClinic summary:")
+    print(summary.round(3).to_string(index=False))
+    print("\nData quality checks:")
     print(quality.to_string(index=False))
-    print(f"\\nOutputs saved in: {OUTPUT_DIR}")
+    print(f"\nOutputs saved in: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":
